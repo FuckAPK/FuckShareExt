@@ -4,4 +4,6 @@
     <string name="title_enable_hook">开启 Hook</string>
     <string name="title_exclude_packages">排除包名</string>
     <string name="desc_exclude_packages">来自这些软件包的intent永远不会被hook（用逗号或空格分隔，留空禁用，例如：com.app, com.app:image/*, *:image/png）</string>
+    <string name="service_unavailable">Xposed 服务未连接</string>
+    <string name="service_unavailable_description">请在 Xposed 管理器中启用本模块后重新打开此页面。</string>
 </resources>

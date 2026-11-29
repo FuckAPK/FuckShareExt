@@ -15,5 +15,6 @@
     <string name="title_enable_force_document_hook" translatable="false">Hook OPEN_DOCUMENT</string>
     <string name="title_exclude_packages">Exclude packages</string>
     <string name="desc_exclude_packages">intent from these packages will never be hooked (separate by comma or space, blank to disable, e.g., com.app, com.app:image/*, *:image/png)</string>
-    >
+    <string name="service_unavailable">Xposed service not connected</string>
+    <string name="service_unavailable_description">Enable this module in your Xposed manager and reopen this page.</string>
 </resources>

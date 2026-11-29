@@ -3,6 +3,8 @@ package org.lyaaz.fuckshare
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,34 +17,71 @@ import androidx.core.content.edit
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import org.lyaaz.ui.PreferenceCategory
+import org.lyaaz.ui.SettingsList
+import org.lyaaz.ui.SettingsMessage
+import org.lyaaz.ui.SettingsScaffold
 import org.lyaaz.ui.SwitchPreferenceItem
 import org.lyaaz.ui.TextFieldPreference
 import org.lyaaz.ui.keyboardAsState
-import org.lyaaz.ui.SettingsScaffold
-import org.lyaaz.ui.SettingsList
 import org.lyaaz.ui.theme.AppTheme as Theme
 
-class SettingsActivity : ComponentActivity(),XposedServiceHelper.OnServiceListener{
+private object XposedServiceHolder : XposedServiceHelper.OnServiceListener {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var registered = false
 
-    companion object {
-        private var mService: XposedService? = null
+    var service by mutableStateOf<XposedService?>(null)
+        private set
+
+    fun ensureRegistered() {
+        if (registered) return
+        registered = true
+        XposedServiceHelper.registerListener(this)
     }
-    private lateinit var setting: Settings
-    private lateinit var prefs: SharedPreferences
-    private var isReady by mutableStateOf(false)
+
+    override fun onServiceBind(service: XposedService) {
+        mainHandler.post { this.service = service }
+    }
+
+    override fun onServiceDied(service: XposedService) {
+        mainHandler.post {
+            if (this.service === service) {
+                this.service = null
+            }
+        }
+    }
+}
+
+class SettingsActivity : ComponentActivity() {
     private var currentUiMode: Int? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        mService?.let { onServiceBind(it) }
-        XposedServiceHelper.registerListener(this)
+        XposedServiceHolder.ensureRegistered()
         enableEdgeToEdge()
         currentUiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         setContent {
             Theme {
+                val service = XposedServiceHolder.service
+                val prefs = remember(service) {
+                    service?.let {
+                        runCatching {
+                            it.getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
+                        }.getOrNull()
+                    }
+                }
                 SettingsScaffold(stringResource(R.string.app_name)) {
-                    if (isReady) {
+                    if (prefs != null) {
+                        val setting = remember(prefs) { Settings.getInstance(prefs) }
                         key(prefs) { SettingsScreen(prefs, setting) }
+                    } else {
+                        SettingsList {
+                            item {
+                                SettingsMessage(
+                                    title = stringResource(R.string.service_unavailable),
+                                    description = stringResource(R.string.service_unavailable_description)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -55,18 +94,6 @@ class SettingsActivity : ComponentActivity(),XposedServiceHelper.OnServiceListen
         if (newUiMode != currentUiMode) {
             recreate()
         }
-    }
-
-    override fun onServiceBind(service: XposedService) {
-        mService = service
-        prefs = service.getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
-        setting = Settings.getInstance(prefs)
-        isReady = true
-    }
-
-    override fun onServiceDied(service: XposedService) {
-        mService = null
-        isReady = false
     }
 }
 
@@ -145,7 +172,7 @@ fun HookCategory(settings: Settings, prefs: SharedPreferences) {
                         }
                         // filter ascii chars
                         excludePackages = it
-                            .filter { c -> c in ('a'..'z') + ('A'..'Z') + ('0'..'9') || c in " ,._:/*" }
+                            .filter { c -> c in ('a'..'z') + ('A'..'Z') + ('0'..'9') || c in " ,._:/*-+" }
                         prefs.edit { putString(Settings.PREF_EXCLUDE_PACKAGES, excludePackages) }
                     }
                 )
