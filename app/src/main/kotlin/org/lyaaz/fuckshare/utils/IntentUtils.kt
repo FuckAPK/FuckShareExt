@@ -46,7 +46,7 @@ object IntentUtils {
         } else {
             @Suppress("DEPRECATION")
             intent.getParcelableArrayExtra(name)
-        }?.map { it as T }?.toTypedArray()
+        }?.filterIsInstance<T>()?.toTypedArray()
     }
 
     /**

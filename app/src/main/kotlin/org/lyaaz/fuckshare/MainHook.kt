@@ -33,7 +33,7 @@ class MainHook : XposedModule() {
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage()) return
         if (param.packageName == FUCK_SHARE_PACKAGE_NAME) return
-        hookActivity()
+        hookActivity(param.packageName)
     }
 
     private fun hookSystem(classLoader: ClassLoader) {
@@ -116,7 +116,7 @@ class MainHook : XposedModule() {
         }
     }
 
-    private fun hookActivity() {
+    private fun hookActivity(defaultPackageName: String) {
         runCatching {
             val method = Activity::class.java.getDeclaredMethod(
                 "startActivityForResult",
@@ -124,7 +124,7 @@ class MainHook : XposedModule() {
                 Int::class.javaPrimitiveType,
                 Bundle::class.java
             )
-            hook(method).intercept(StartActivityForResultHooker())
+            hook(method).intercept(StartActivityForResultHooker(defaultPackageName))
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook startActivityForResult", it)
         }.onSuccess {
@@ -132,10 +132,12 @@ class MainHook : XposedModule() {
         }
     }
 
-    private inner class StartActivityForResultHooker : Hooker {
+    private inner class StartActivityForResultHooker(
+        private val defaultPackageName: String
+    ) : Hooker {
         override fun intercept(chain: Chain): Any? {
             val args = runCatching {
-                val callingPackage = ""
+                val callingPackage = (chain.thisObject as? Activity)?.packageName ?: defaultPackageName
                 val intent = chain.getArg(0) as? Intent
                 intent?.let { process(it, callingPackage) }?.let { newIntent ->
                     chain.args.toTypedArray().also { it[0] = newIntent }
@@ -153,7 +155,11 @@ class MainHook : XposedModule() {
                 val callingPackage = chain.getArg(1) as? String ?: ""
                 val intent = chain.getArg(3) as? Intent
                 intent?.let { process(it, callingPackage) }?.let { newIntent ->
-                    chain.args.toTypedArray().also { it[3] = newIntent }
+                    chain.args.toTypedArray().also {
+                        it[3] = newIntent
+                        it[4] = newIntent.type
+                            ?: if (intent.action == Intent.ACTION_CHOOSER) null else chain.getArg(4)
+                    }
                 }
             }.onFailure {
                 log(Log.ERROR, TAG, "Error in startActivityAsUser hook", it)
@@ -229,9 +235,12 @@ class MainHook : XposedModule() {
 
         return extraIntent.apply {
             setClassName(FUCK_SHARE_PACKAGE_NAME, className)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            // Never set NEW_TASK on result-expecting picker/document intents or ActivityStarter cancels the result.
+            if (className == HANDLE_SHARE_ACTIVITY_NAME) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
         }.also {
-            log(Log.INFO, TAG, "FS: hooked from $callingPackage, intent: $intent, to: $this")
+            log(Log.INFO, TAG, "FS: hooked from $callingPackage, intent: $intent, to: $it")
         }
     }
 
