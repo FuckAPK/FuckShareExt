@@ -8,35 +8,90 @@ import android.os.Bundle
 import android.os.IBinder
 import android.service.chooser.ChooserAction
 import android.util.Log
+import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.Chain
+import io.github.libxposed.api.XposedInterface.HookHandle
 import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import org.lyaaz.fuckshare.utils.IntentUtils
+import java.lang.reflect.Executable
 
 class MainHook : XposedModule() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var settings: Settings
 
-    override fun onModuleLoaded(param: ModuleLoadedParam) {
+    @Volatile
+    private var isSystemServer: Boolean = false
+
+    @Volatile
+    private var systemServerClassLoader: ClassLoader? = null
+
+    @Volatile
+    private var hookedAppPackageName: String? = null
+
+    private val supportsHotReload: Boolean
+        get() = apiVersion >= XposedInterface.API_102
+
+    private fun initSettings() {
         prefs = getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
         settings = Settings.getInstance(prefs)
     }
 
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        isSystemServer = param.isSystemServer
+        initSettings()
+    }
+
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
-        hookSystem(param.classLoader)
+        if (!isSystemServer) return
+        systemServerClassLoader = param.classLoader
+        hookSystem(param.classLoader, registry = null)
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage()) return
         if (param.packageName == FUCK_SHARE_PACKAGE_NAME) return
-        hookActivity(param.packageName)
+        hookedAppPackageName = param.packageName
+        hookActivity(param.packageName, registry = null)
     }
 
-    private fun hookSystem(classLoader: ClassLoader) {
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        if (!supportsHotReload) return false
+        val state = HashMap<String, Any?>(2)
+        state[KEY_SYSTEM_SERVER_CLASS_LOADER] = systemServerClassLoader
+        state[KEY_HOOKED_APP_PACKAGE] = hookedAppPackageName
+        param.setSavedInstanceState(state)
+        log(Log.INFO, TAG, "FS: preparing hot reload (isSystemServer=$isSystemServer)")
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        isSystemServer = param.isSystemServer
+        if (!supportsHotReload) return
+        initSettings()
+        val state = param.savedInstanceState as? Map<*, *>
+        systemServerClassLoader = state?.get(KEY_SYSTEM_SERVER_CLASS_LOADER) as? ClassLoader
+        hookedAppPackageName = state?.get(KEY_HOOKED_APP_PACKAGE) as? String
+
+        val registry = HotReloadRegistry(param.oldHookHandles)
+        val sysClassLoader = systemServerClassLoader
+        if (isSystemServer && sysClassLoader != null) {
+            hookSystem(sysClassLoader, registry)
+        }
+        val appPackage = hookedAppPackageName
+        if (appPackage != null) {
+            hookActivity(appPackage, registry)
+        }
+        registry.unhookRemaining(this)
+    }
+
+    private fun hookSystem(classLoader: ClassLoader, registry: HotReloadRegistry?) {
         val activityTaskManagerServiceClass = runCatching {
             Class.forName(
                 "com.android.server.wm.ActivityTaskManagerService",
@@ -64,7 +119,12 @@ class MainHook : XposedModule() {
                 Int::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType
             )
-            hook(method).intercept(StartActivityAsUserHooker())
+            installHook(
+                id = HOOK_ID_START_ACTIVITY_AS_USER,
+                executable = method,
+                registry = registry,
+                hooker = StartActivityAsUserHooker()
+            )
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook startActivityAsUser", it)
         }.onSuccess {
@@ -104,7 +164,12 @@ class MainHook : XposedModule() {
                         )
                     }
                     check(method.returnType == intType) { "Unexpected return type: $method" }
-                    hook(method).intercept(PendingIntentActivityStartHooker(multiple))
+                    installHook(
+                        id = "$HOOK_ID_PENDING_INTENT_PREFIX$name",
+                        executable = method,
+                        registry = registry,
+                        hooker = PendingIntentActivityStartHooker(multiple)
+                    )
                 }.onFailure {
                     log(Log.ERROR, TAG, "Unsupported $name signature; leaving original path unchanged", it)
                 }.onSuccess {
@@ -116,7 +181,7 @@ class MainHook : XposedModule() {
         }
     }
 
-    private fun hookActivity(defaultPackageName: String) {
+    private fun hookActivity(defaultPackageName: String, registry: HotReloadRegistry?) {
         runCatching {
             val method = Activity::class.java.getDeclaredMethod(
                 "startActivityForResult",
@@ -124,11 +189,77 @@ class MainHook : XposedModule() {
                 Int::class.javaPrimitiveType,
                 Bundle::class.java
             )
-            hook(method).intercept(StartActivityForResultHooker(defaultPackageName))
+            installHook(
+                id = HOOK_ID_START_ACTIVITY_FOR_RESULT,
+                executable = method,
+                registry = registry,
+                hooker = StartActivityForResultHooker(defaultPackageName)
+            )
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook startActivityForResult", it)
         }.onSuccess {
             log(Log.INFO, TAG, "FS: hooked startActivityForResult")
+        }
+    }
+
+    private fun installHook(
+        id: String,
+        executable: Executable,
+        registry: HotReloadRegistry?,
+        hooker: Hooker
+    ): HookHandle {
+        if (supportsHotReload && registry != null) {
+            val oldHandle = registry.find(id, executable)
+            if (oldHandle != null) {
+                val replaced = oldHandle.replaceHook(hooker)
+                registry.consume(id)
+                return replaced
+            }
+        }
+        val builder = hook(executable)
+        if (supportsHotReload) {
+            builder.setId(id)
+        }
+        return builder.intercept(hooker)
+    }
+
+    private class HotReloadRegistry(oldHandles: List<HookHandle>) {
+        private val remainingById = LinkedHashMap<String, HookHandle>()
+        private val remainingUnkeyed = ArrayList<HookHandle>()
+
+        init {
+            for (handle in oldHandles) {
+                val id = runCatching { handle.id }.getOrNull()
+                if (!id.isNullOrEmpty() && !remainingById.containsKey(id)) {
+                    remainingById[id] = handle
+                } else {
+                    remainingUnkeyed.add(handle)
+                }
+            }
+        }
+
+        fun find(id: String, executable: Executable): HookHandle? {
+            val existing = remainingById[id] ?: return null
+            return if (existing.executable == executable) existing else null
+        }
+
+        fun consume(id: String) {
+            remainingById.remove(id)
+        }
+
+        fun unhookRemaining(module: XposedModule) {
+            val stale = ArrayList<HookHandle>(remainingById.size + remainingUnkeyed.size)
+            stale.addAll(remainingById.values)
+            stale.addAll(remainingUnkeyed)
+            remainingById.clear()
+            remainingUnkeyed.clear()
+            for (handle in stale) {
+                runCatching {
+                    handle.unhook()
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "Failed to unhook stale handle ${handle.executable}", it)
+                }
+            }
         }
     }
 
@@ -290,6 +421,11 @@ class MainHook : XposedModule() {
 
     companion object {
         private const val TAG = "FuckShareExt"
+        private const val KEY_SYSTEM_SERVER_CLASS_LOADER = "systemServerClassLoader"
+        private const val KEY_HOOKED_APP_PACKAGE = "hookedAppPackage"
+        private const val HOOK_ID_START_ACTIVITY_AS_USER = "start_activity_as_user"
+        private const val HOOK_ID_PENDING_INTENT_PREFIX = "pending_intent:"
+        private const val HOOK_ID_START_ACTIVITY_FOR_RESULT = "start_activity_for_result"
         private const val FUCK_SHARE_PACKAGE_NAME = "org.lyaaz.fuckshare"
         private const val HANDLE_SHARE_ACTIVITY_NAME = "$FUCK_SHARE_PACKAGE_NAME.HandleShareActivity"
         private const val CONTENT_PROXY_ACTIVITY = "$FUCK_SHARE_PACKAGE_NAME.ContentProxyActivity"
