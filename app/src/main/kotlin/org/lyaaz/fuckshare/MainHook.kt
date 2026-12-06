@@ -2,7 +2,6 @@ package org.lyaaz.fuckshare
 
 import android.app.Activity
 import android.content.Intent
-import android.content.SharedPreferences
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -23,8 +22,8 @@ import java.lang.reflect.Executable
 
 class MainHook : XposedModule() {
 
-    private lateinit var prefs: SharedPreferences
-    private lateinit var settings: Settings
+    @Volatile
+    private var settings: Settings? = null
 
     @Volatile
     private var isSystemServer: Boolean = false
@@ -39,8 +38,12 @@ class MainHook : XposedModule() {
         get() = apiVersion >= XposedInterface.API_102
 
     private fun initSettings() {
-        prefs = getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
-        settings = Settings.getInstance(prefs)
+        settings = runCatching {
+            val prefs = getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
+            Settings.getInstance(prefs)
+        }.onFailure {
+            log(Log.WARN, TAG, "Remote preferences unavailable", it)
+        }.getOrNull()
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
@@ -56,6 +59,7 @@ class MainHook : XposedModule() {
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage()) return
+        if (isSystemServer || param.packageName == "android") return
         if (param.packageName == FUCK_SHARE_PACKAGE_NAME) return
         hookedAppPackageName = param.packageName
         hookActivity(param.packageName, registry = null)
@@ -85,7 +89,7 @@ class MainHook : XposedModule() {
             hookSystem(sysClassLoader, registry)
         }
         val appPackage = hookedAppPackageName
-        if (appPackage != null) {
+        if (!isSystemServer && appPackage != null) {
             hookActivity(appPackage, registry)
         }
         registry.unhookRemaining(this)
@@ -103,9 +107,11 @@ class MainHook : XposedModule() {
         }.getOrNull() ?: return
 
         runCatching {
+            val appThreadClass = classLoader.loadClass("android.app.IApplicationThread")
+            val profilerInfoClass = classLoader.loadClass("android.app.ProfilerInfo")
             val method = activityTaskManagerServiceClass.getDeclaredMethod(
                 "startActivityAsUser",
-                classLoader.loadClass("android.app.IApplicationThread"),
+                appThreadClass,
                 String::class.java,
                 String::class.java,
                 Intent::class.java,
@@ -114,7 +120,7 @@ class MainHook : XposedModule() {
                 String::class.java,
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
-                classLoader.loadClass("android.app.ProfilerInfo"),
+                profilerInfoClass,
                 Bundle::class.java,
                 Int::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType
@@ -125,6 +131,14 @@ class MainHook : XposedModule() {
                 registry = registry,
                 hooker = StartActivityAsUserHooker()
             )
+            // Deoptimize forwarding overloads so ART does not inline the terminal startActivityAsUser.
+            for (candidate in activityTaskManagerServiceClass.declaredMethods) {
+                if (candidate != method &&
+                    (candidate.name == "startActivity" || candidate.name == "startActivityAsUser")
+                ) {
+                    runCatching { deoptimize(candidate) }
+                }
+            }
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook startActivityAsUser", it)
         }.onSuccess {
@@ -346,20 +360,22 @@ class MainHook : XposedModule() {
     }
 
     private fun process(intent: Intent, callingPackage: String): Intent? {
-        // Never remove a descriptor-bearing chooser wrapper before the framework can reject it.
-        if (intent.hasFileDescriptors()) return null
-        if (callingPackage == FUCK_SHARE_PACKAGE_NAME || intent.action !in hookedIntents) {
+        val action = intent.action
+        if (action == null || action !in hookedIntents || callingPackage == FUCK_SHARE_PACKAGE_NAME) {
             return null
         }
 
-        if (!settings.enableHook) return null
-        val rules = settings.excludePackages
-        if (callingPackage in rules) return null
-        val extraIntent = retrieveExtraIntent(Intent(intent)) ?: return null
-        if (excludeRuleMatch(rules, callingPackage, extraIntent.type)) {
+        val currentSettings = settings ?: return null
+        if (!currentSettings.enableHook) return null
+        if (currentSettings.isPackageFullyExcluded(callingPackage)) return null
+        // Never remove a descriptor-bearing chooser wrapper before the framework can reject it.
+        if (intent.hasFileDescriptors()) return null
+
+        val extraIntent = retrieveExtraIntent(intent) ?: return null
+        if (currentSettings.isExcluded(callingPackage, extraIntent.type)) {
             return null
         }
-        if (!actionHookEnabled(extraIntent.action)) {
+        if (!actionHookEnabled(currentSettings, extraIntent.action)) {
             return null
         }
         val className = actionClassMap[extraIntent.action] ?: return null
@@ -375,17 +391,15 @@ class MainHook : XposedModule() {
         }
     }
 
-    private fun actionHookEnabled(action: String?): Boolean {
-        return actionHookEnableMap.getOrDefault(action) { false }.invoke()
+    private fun actionHookEnabled(currentSettings: Settings, action: String?): Boolean {
+        return when (action) {
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> currentSettings.enableForceForwardHook
+            Intent.ACTION_PICK -> currentSettings.enableForcePickerHook
+            Intent.ACTION_GET_CONTENT -> currentSettings.enableForceContentHook
+            Intent.ACTION_OPEN_DOCUMENT -> currentSettings.enableForceDocumentHook
+            else -> false
+        }
     }
-
-    private val actionHookEnableMap = mapOf(
-        Intent.ACTION_SEND to { settings.enableForceForwardHook },
-        Intent.ACTION_SEND_MULTIPLE to { settings.enableForceForwardHook },
-        Intent.ACTION_PICK to { settings.enableForcePickerHook },
-        Intent.ACTION_GET_CONTENT to { settings.enableForceContentHook },
-        Intent.ACTION_OPEN_DOCUMENT to { settings.enableForceDocumentHook }
-    )
 
     private fun retrieveExtraIntent(intent: Intent): Intent? {
         return if (intent.action == Intent.ACTION_CHOOSER) {
@@ -394,13 +408,15 @@ class MainHook : XposedModule() {
                 Intent.EXTRA_INTENT,
                 Intent::class.java
             )?.let { Intent(it) }?.apply {
-                setOf(Intent.EXTRA_INITIAL_INTENTS, Intent.EXTRA_ALTERNATE_INTENTS).forEach {
-                    IntentUtils.backupArrayExtras<Intent>(
-                        intent,
-                        this,
-                        it
-                    )
+                val outerGrantFlags = intent.flags and URI_GRANT_FLAGS
+                if (outerGrantFlags != 0) {
+                    addFlags(outerGrantFlags)
                 }
+                if (clipData == null && intent.clipData != null) {
+                    clipData = intent.clipData
+                }
+                IntentUtils.backupArrayExtras<Intent>(intent, this, Intent.EXTRA_INITIAL_INTENTS)
+                IntentUtils.backupArrayExtras<Intent>(intent, this, Intent.EXTRA_ALTERNATE_INTENTS)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     IntentUtils.backupArrayExtras<ChooserAction>(
                         intent,
@@ -408,14 +424,13 @@ class MainHook : XposedModule() {
                         Intent.EXTRA_CHOOSER_CUSTOM_ACTIONS
                     )
                 }
-            } ?: return null
-        } else {
-            intent.component?.let {
-                if (it.packageName != "com.android.documentsui") {
-                    return null
-                }
             }
-            intent
+        } else {
+            val component = intent.component
+            if (component != null && component.packageName !in ALLOWED_EXPLICIT_PACKAGES) {
+                return null
+            }
+            Intent(intent)
         }
     }
 
@@ -429,6 +444,16 @@ class MainHook : XposedModule() {
         private const val FUCK_SHARE_PACKAGE_NAME = "org.lyaaz.fuckshare"
         private const val HANDLE_SHARE_ACTIVITY_NAME = "$FUCK_SHARE_PACKAGE_NAME.HandleShareActivity"
         private const val CONTENT_PROXY_ACTIVITY = "$FUCK_SHARE_PACKAGE_NAME.ContentProxyActivity"
+        private const val URI_GRANT_FLAGS =
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+
+        private val ALLOWED_EXPLICIT_PACKAGES = setOf(
+            "com.android.documentsui",
+            "com.google.android.documentsui"
+        )
 
         private val hookedIntents = setOf(
             Intent.ACTION_CHOOSER,
@@ -445,26 +470,5 @@ class MainHook : XposedModule() {
             Intent.ACTION_GET_CONTENT to CONTENT_PROXY_ACTIVITY,
             Intent.ACTION_OPEN_DOCUMENT to CONTENT_PROXY_ACTIVITY
         )
-
-        private fun excludeRuleMatch(
-            rules: Set<String>,
-            packageName: String,
-            mimeType: String?
-        ): Boolean {
-            val lowerMimeType = mimeType?.lowercase()
-            return rules.any { rule ->
-                val colonIndex = rule.indexOf(':')
-                val targetPkg = if (colonIndex == -1) rule else rule.substring(0, colonIndex)
-                val targetMime = if (colonIndex == -1) "*" else rule.substring(colonIndex + 1).lowercase()
-
-                val pkgMatch = targetPkg.isBlank() || targetPkg == "*" || targetPkg == packageName
-                if (!pkgMatch) return@any false
-
-                val mimePattern = if (targetMime.isBlank()) "*" else targetMime
-                mimePattern == "*" || mimePattern == "*/*" || mimePattern == lowerMimeType ||
-                        (mimePattern.endsWith("/*") && lowerMimeType?.startsWith(mimePattern.removeSuffix("*")) == true)
-            }
-        }
-
     }
 }
