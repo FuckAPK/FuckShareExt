@@ -382,10 +382,6 @@ class MainHook : XposedModule() {
 
         return extraIntent.apply {
             setClassName(FUCK_SHARE_PACKAGE_NAME, className)
-            // Never set NEW_TASK on result-expecting picker/document intents or ActivityStarter cancels the result.
-            if (className == HANDLE_SHARE_ACTIVITY_NAME) {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            }
         }.also {
             log(Log.INFO, TAG, "FS: hooked from $callingPackage, intent: $intent, to: $it")
         }
